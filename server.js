@@ -3,6 +3,7 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const { AccessToken, RoomServiceClient } = require('livekit-server-sdk');
+const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
 app.use(cors());
@@ -10,12 +11,25 @@ app.use(express.json());
 
 // ─── Validate environment ────────────────────────────────────────────────────
 
-const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, PORT = 3000 } = process.env;
+const {
+  LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET,
+  SUPABASE_URL, SUPABASE_SERVICE_KEY,
+  PORT = 3000,
+} = process.env;
 
 if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
   console.error('❌  Missing LiveKit credentials. Copy .env.example to .env and fill in your values.');
   process.exit(1);
 }
+
+if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
+  console.error('❌  Missing Supabase credentials. Add SUPABASE_URL and SUPABASE_SERVICE_KEY to .env');
+  process.exit(1);
+}
+
+// ─── Supabase client (service role — bypasses RLS for server-side checks) ───
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
 // ─── LiveKit room service client ─────────────────────────────────────────────
 
@@ -130,32 +144,59 @@ app.post('/api/camera-token', async (req, res) => {
 /**
  * POST /api/viewer-token
  *
- * Issues a token for a viewer (subscriber only).
- * The viewer can see and hear all camera tracks but cannot publish.
+ * Issues a LiveKit token for a viewer after verifying event access.
+ * - Free events (price IS NULL or 0): any authenticated user may join.
+ * - Paid events (price > 0): user must have a tickets row with status = 'paid'.
  *
- * Body: { eventId: string, viewerId: string }
+ * Body: { eventId: string, userId: string }
  * Response: { token: string, wsUrl: string }
  */
 app.post('/api/viewer-token', async (req, res) => {
-  const { eventId, viewerId } = req.body;
+  const { eventId, userId } = req.body;
 
-  if (!eventId || !viewerId) {
-    return res.status(400).json({ error: 'eventId and viewerId are required' });
+  if (!eventId || !userId) {
+    return res.status(400).json({ error: 'eventId and userId are required' });
   }
 
-  const roomName = `nile-event-${eventId}`;
-
   try {
-    const token = await buildToken({
-      identity: `viewer-${viewerId}`,
-      name: `Viewer ${viewerId}`,
+    // 1. Fetch the event + any ticket for this user in one query
+    const { data: event, error: eventError } = await supabase
+      .from('events')
+      .select('id, status, livekit_room, price, tickets!left(status)')
+      .eq('id', eventId)
+      .eq('tickets.user_id', userId)
+      .single();
+
+    if (eventError || !event) {
+      return res.status(404).json({ error: 'Event not found' });
+    }
+
+    // 2. Event must be live
+    if (event.status !== 'live') {
+      return res.status(403).json({ error: 'Event is not currently live' });
+    }
+
+    // 3. Paid events require a valid ticket
+    if (event.price > 0) {
+      const ticket = event.tickets?.[0];
+      if (!ticket || ticket.status !== 'paid') {
+        console.log(`🚫  Access denied — no valid ticket: user=${userId} event=${eventId}`);
+        return res.status(403).json({ error: 'A valid ticket is required to join this event' });
+      }
+    }
+
+    // 4. All checks passed — issue the LiveKit token
+    const roomName = event.livekit_room || `nile-event-${eventId}`;
+    const token = buildToken({
+      identity: `viewer-${userId}`,
+      name: `Viewer ${userId}`,
       roomName,
       canPublish: false,
       canSubscribe: true,
-      metadata: JSON.stringify({ role: 'viewer' }),
+      metadata: JSON.stringify({ role: 'viewer', userId }),
     });
 
-    console.log(`👁  Issued viewer token → ${roomName}`);
+    console.log(`👁  Issued viewer token: user=${userId} → ${roomName}`);
     res.json({ token, wsUrl: LIVEKIT_URL });
   } catch (err) {
     console.error('Failed to issue viewer token:', err);
